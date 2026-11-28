@@ -1,0 +1,9 @@
+[package]
+name = "analyzer-chess"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shakmaty.workspace = true
+thiserror.workspace = true

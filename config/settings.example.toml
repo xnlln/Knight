@@ -1,0 +1,9 @@
+engine_path = "resources/stockfish/stockfish.exe"
+threads = 4
+hash_mb = 128
+depth = 22
+multipv = 3
+time_ms = 3000
+capture_fps = 8
+confidence = 0.92
+compact = false

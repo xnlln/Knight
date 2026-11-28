@@ -1,0 +1,19 @@
+[package]
+name = "analyzer-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+analyzer-storage = { path = "../storage" }
+analyzer-chess = { path = "../chess_core" }
+analyzer-capture = { path = "../capture" }
+analyzer-recognition = { path = "../board_recognition" }
+analyzer-engine = { path = "../engine" }
+analyzer-analysis = { path = "../analysis" }
+analyzer-networking = { path = "../networking" }
+image.workspace = true
+toml.workspace = true
+serde_json.workspace = true
