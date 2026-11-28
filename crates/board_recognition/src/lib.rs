@@ -618,6 +618,10 @@ pub struct Worker {
 }
 impl Worker {
     pub fn new(bank: Recognizer) -> Self {
+        Self::with_update_callback(bank, || {})
+    }
+
+    pub fn with_update_callback(bank: Recognizer, on_update: impl Fn() + Send + 'static) -> Self {
         let mail = Arc::new(Mailbox {
             job: Mutex::new(None),
             wake: Condvar::new(),
@@ -663,6 +667,7 @@ impl Worker {
                 if let Ok(mut slot) = r.lock() {
                     *slot = Some(result);
                 }
+                on_update();
             }
         });
         Self { mail, result, bank }

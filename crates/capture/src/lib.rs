@@ -60,6 +60,14 @@ pub struct Capture {
 }
 impl Capture {
     pub fn start(region: Region, fps: u32) -> Result<Self, Error> {
+        Self::start_with_update_callback(region, fps, || {})
+    }
+
+    pub fn start_with_update_callback(
+        region: Region,
+        fps: u32,
+        on_update: impl Fn() + Send + 'static,
+    ) -> Result<Self, Error> {
         let displays = monitors()?;
         let monitor = displays[validate_region(&region, &displays)?].clone();
         let this = Self {
@@ -94,6 +102,7 @@ impl Capture {
                                 last_frame=Instant::now();received_first=true;
                                 if let Ok(mut slot)=latest.lock(){ *slot=Some(frame); }
                                 set_status("Live · Windows Graphics Capture".into());
+                                on_update();
                             } else if !received_first && last_frame.elapsed()>Duration::from_secs(10) {
                                 return Err(Error::Worker("No frames for 10 seconds. Check display availability, protected content, and Windows capture permissions.".into()));
                             }
@@ -108,6 +117,7 @@ impl Capture {
             };
             if let Err(e)=run(){set_status(e.to_string());} else {set_status("Stopped".into());}
             finished.store(true,Ordering::Release);
+            on_update();
         }).map_err(|e|Error::Worker(e.to_string()))?;
         Ok(this)
     }

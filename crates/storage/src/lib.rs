@@ -25,6 +25,48 @@ pub struct Region {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchPreset {
+    Bullet,
+    #[default]
+    Blitz,
+    TenMinute,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchLimits {
+    pub depth: u16,
+    pub time_ms: u64,
+    pub multipv: u16,
+}
+
+impl SearchPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bullet => "Bullet",
+            Self::Blitz => "Blitz",
+            Self::TenMinute => "10 min",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn limits(self) -> Option<SearchLimits> {
+        let (depth, time_ms, multipv) = match self {
+            Self::Bullet => (22, 250, 1),
+            Self::Blitz => (30, 900, 1),
+            Self::TenMinute => (36, 2500, 2),
+            Self::Custom => return None,
+        };
+        Some(SearchLimits {
+            depth,
+            time_ms,
+            multipv,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -41,14 +83,22 @@ pub struct Settings {
     pub limit_strength: bool,
     pub elo: u16,
     pub show_best_move: bool,
+    pub auto_analyze: bool,
+    pub search_preset: SearchPreset,
+}
+
+pub fn automatic_threads() -> u16 {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .div_ceil(2)
+        .clamp(1, 4) as u16
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
         Self {
             engine_path: "resources/stockfish/stockfish.exe".into(),
-            threads: (cpus.saturating_sub(1).clamp(1, 8)) as u16,
+            threads: automatic_threads(),
             hash_mb: 128,
             depth: 22,
             multipv: 3,
@@ -60,6 +110,8 @@ impl Default for Settings {
             limit_strength: false,
             elo: 1800,
             show_best_move: true,
+            auto_analyze: true,
+            search_preset: SearchPreset::Blitz,
         }
     }
 }
@@ -170,6 +222,9 @@ mod tests {
         assert!(!old.limit_strength);
         assert_eq!(old.elo, 1800);
         assert!(old.show_best_move);
+        assert!(old.auto_analyze);
+        assert_eq!(old.search_preset, SearchPreset::Blitz);
+        assert_eq!(old.threads, 2);
     }
     #[test]
     fn sqlite_history() {

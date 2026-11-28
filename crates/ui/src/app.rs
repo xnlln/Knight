@@ -4,7 +4,7 @@ use analyzer_chess::{Game, Move, Square, fen};
 use analyzer_engine::{Client, Info, Options, State};
 use analyzer_networking::{Session, Snapshot};
 use analyzer_recognition::{Recognizer, Track, Worker};
-use analyzer_storage::{History, Settings};
+use analyzer_storage::{History, SearchPreset, Settings, automatic_threads};
 use eframe::egui;
 use image::RgbaImage;
 use std::{
@@ -29,7 +29,6 @@ pub struct AnalyzerApp {
     pub(crate) editor_metadata: String,
     pub(crate) engine: Client,
     pub(crate) engine_state: State,
-    pub(crate) auto_analyze: bool,
     pub(crate) evaluations: HashMap<String, Info>,
     pub(crate) review: VecDeque<String>,
     pub(crate) handled_generation: u64,
@@ -66,6 +65,7 @@ pub struct AnalyzerApp {
     pub(crate) pgn_input: String,
     pub(crate) inspector: crate::panels::Inspector,
     capture_first: bool,
+    repaint: egui::Context,
     backdrop: egui::TextureHandle,
     pub(crate) reader: crate::reader::PositionReader,
 }
@@ -108,7 +108,9 @@ impl AnalyzerApp {
             .unwrap_or_default();
         let game = Game::default();
         let fen_input = fen(&game.position);
-        Self {
+        let repaint = cc.egui_ctx.clone();
+        let tracking_repaint = cc.egui_ctx.clone();
+        let mut app = Self {
             settings,
             db,
             notice,
@@ -122,9 +124,8 @@ impl AnalyzerApp {
             editor_board: [None; 64],
             brush: Some('P'),
             editor_metadata: "w - - 0 1".into(),
-            engine: Client::new(),
+            engine: Client::with_update_callback(move || repaint.request_repaint()),
             engine_state: State::default(),
-            auto_analyze: true,
             evaluations,
             review: VecDeque::new(),
             handled_generation: 0,
@@ -138,7 +139,9 @@ impl AnalyzerApp {
             preview: None,
             last_image: None,
             capture_status: "Capture stopped".into(),
-            recognizer: Worker::new(bank),
+            recognizer: Worker::with_update_callback(bank, move || {
+                tracking_repaint.request_repaint()
+            }),
             recognition_enabled: false,
             recognition_status: String::new(),
             orientation: 0,
@@ -161,9 +164,14 @@ impl AnalyzerApp {
             pgn_input: String::new(),
             inspector: Default::default(),
             capture_first: false,
+            repaint: cc.egui_ctx.clone(),
             backdrop,
             reader: Default::default(),
+        };
+        if app.settings.auto_analyze {
+            app.analyze(app.fen_input.clone());
         }
+        app
     }
     pub(crate) fn guest(&self) -> bool {
         self.session.as_ref().is_some_and(|s| !s.host)
@@ -185,7 +193,7 @@ impl AnalyzerApp {
         } else {
             path
         };
-        Options {
+        let mut options = Options {
             path: path.to_string_lossy().into(),
             threads: self.settings.threads,
             hash_mb: self.settings.hash_mb,
@@ -193,11 +201,40 @@ impl AnalyzerApp {
             depth: self.settings.depth,
             time_ms: self.settings.time_ms,
             elo: self.settings.limit_strength.then_some(self.settings.elo),
+        };
+        if let Some(preset) = self.settings.search_preset.limits() {
+            options.threads = automatic_threads();
+            options.hash_mb = 128;
+            options.multipv = preset.multipv;
+            options.depth = preset.depth;
+            options.time_ms = preset.time_ms;
+            options.elo = None;
+        }
+        options
+    }
+    pub(crate) fn select_preset(&mut self, preset: SearchPreset) {
+        self.review.clear();
+        let changed = self.settings.search_preset != preset;
+        self.settings.search_preset = preset;
+        if !self.guest() {
+            self.analyze(fen(&self.game.position));
+        }
+        if changed || preset == SearchPreset::Custom {
+            self.save_settings();
         }
     }
     pub(crate) fn analyze(&mut self, position: String) {
-        if let Err(e) = self.engine.analyze(position, self.options()) {
-            self.notice = e;
+        match self.engine.analyze(position.clone(), self.options()) {
+            Ok(generation) => {
+                self.engine_state = State {
+                    generation,
+                    fen: position,
+                    searching: true,
+                    status: "Starting analysis…".into(),
+                    ..State::default()
+                };
+            }
+            Err(e) => self.notice = e,
         }
     }
     pub(crate) fn changed(&mut self, label: &str) {
@@ -207,15 +244,16 @@ impl AnalyzerApp {
         self.pending_move = None;
         self.stable_count = 0;
         self.last_hash = 0;
+        self.review.clear();
+        if self.settings.auto_analyze && !self.guest() {
+            self.analyze(self.fen_input.clone());
+        } else if self.engine_state.searching && !self.guest() {
+            let _ = self.engine.stop();
+        }
         if let Some(db) = &self.db
             && let Err(e) = db.insert(&self.fen_input, label)
         {
             self.notice = e.to_string();
-        }
-        if self.auto_analyze && !self.guest() {
-            self.analyze(self.fen_input.clone());
-        } else if self.engine_state.searching {
-            let _ = self.engine.stop();
         }
     }
     pub(crate) fn make_move(&mut self, m: Move) {
@@ -265,7 +303,6 @@ impl AnalyzerApp {
                 self.orientation = if self.orientation == 2 { 2 } else { 1 };
                 self.capture_read_after = None;
                 self.recognition_enabled = self.capture.is_some();
-                self.auto_analyze = true;
                 self.last_hash = 0;
                 self.stable_count = 0;
                 self.stable_placement.clear();
@@ -291,7 +328,14 @@ impl AnalyzerApp {
     pub(crate) fn start_capture(&mut self) {
         self.stop_capture();
         if let Some(region) = self.settings.region.clone() {
-            match Capture::start(region, self.settings.capture_fps) {
+            let repaint = self.repaint.clone();
+            match Capture::start_with_update_callback(
+                region,
+                self.settings.capture_fps,
+                move || {
+                    repaint.request_repaint();
+                },
+            ) {
                 Ok(c) => {
                     self.capture = Some(c);
                     self.capture_status = "Waiting for the board…".into();
@@ -399,7 +443,9 @@ impl AnalyzerApp {
         self.poll_tracking();
         if !self.guest() {
             if let Some(state) = self.engine.take_updated_state() {
-                self.engine_state = state;
+                if state.generation >= self.engine_state.generation {
+                    self.engine_state = state;
+                }
             } else if self.engine_state.status == "Host engine" {
                 self.engine_state = self.engine.state();
             }
@@ -470,21 +516,23 @@ impl AnalyzerApp {
                 }
             }
         }
-        if self.track_pending || self.pending_move.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(32));
-        } else if self.capture.is_some()
-            || self.selector.is_some()
-            || self.engine_state.searching
-            || self.session.is_some()
-            || !self.review.is_empty()
+        if self.pending_move.is_some()
+            && let Some(sample) = self.track_sample
         {
+            ctx.request_repaint_after(self.tracking_interval().saturating_sub(sample.elapsed()));
+        }
+        if let Some(when) = self.capture_read_after
+            && self.last_image.is_some()
+        {
+            ctx.request_repaint_after(when.saturating_duration_since(Instant::now()));
+        }
+        if self.capture.is_some() || self.selector.is_some() || self.session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
     pub(crate) fn use_recognizer(&mut self, bank: Recognizer) {
-        self.recognizer = Worker::new(bank);
+        let repaint = self.repaint.clone();
+        self.recognizer = Worker::with_update_callback(bank, move || repaint.request_repaint());
         self.track_pending = false;
         self.pending_move = None;
     }
@@ -551,17 +599,20 @@ impl AnalyzerApp {
 
         // WGC can go idle after delivering the changed frame. Keep the same
         // confirmation interval without classifying an identical frame again.
-        let interval = Duration::from_millis(u64::from(
-            (1000 / self.settings.capture_fps.max(1)).max(110),
-        ));
         if self
             .track_sample
-            .is_some_and(|sample| sample.elapsed() >= interval)
+            .is_some_and(|sample| sample.elapsed() >= self.tracking_interval())
             && let Some(track) = self.pending_move.take()
         {
             self.track_sample = Some(Instant::now());
             self.confirm_track(track);
         }
+    }
+
+    fn tracking_interval(&self) -> Duration {
+        Duration::from_millis(u64::from(
+            (1000 / self.settings.capture_fps.max(1)).max(110),
+        ))
     }
 
     fn confirm_track(&mut self, track: Track) {
@@ -663,11 +714,11 @@ impl AnalyzerApp {
                                 .min((height - 72.0).max(300.0));
                             if self.capture_first {
                                 self.capture_panel(ui);
-                                self.board_surface(ui, size);
-                            } else {
-                                self.board_surface(ui, size);
-                                self.evaluation_panel(ui);
-                                self.inspector_panel(ui);
+                            }
+                            self.board_surface(ui, size);
+                            self.evaluation_panel(ui);
+                            self.inspector_panel(ui);
+                            if !self.capture_first {
                                 self.capture_panel(ui);
                             }
                         });
@@ -745,36 +796,76 @@ impl AnalyzerApp {
                         .color(glass::TEXT),
                 );
                 ui.add_space(8.0);
-                if ui
-                    .add(egui::Button::selectable(!self.capture_first, "Analyze"))
-                    .clicked()
-                {
-                    self.capture_first = false;
-                }
-                if ui
-                    .add(egui::Button::selectable(self.capture_first, "Capture"))
-                    .clicked()
-                {
-                    self.capture_first = true;
-                }
-                if ui.available_width() > 235.0 {
+                self.search_presets(ui);
+                if ui.available_width() > 255.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.workspace_actions(ui)
+                        self.header_actions(ui)
                     });
                 } else {
-                    ui.menu_button("More", |ui| self.workspace_actions(ui));
+                    self.header_actions(ui);
                 }
             });
         });
     }
 
-    fn workspace_actions(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Settings").clicked() {
+    fn search_presets(&mut self, ui: &mut egui::Ui) {
+        let enabled = !self.guest();
+        for (preset, help) in [
+            (
+                SearchPreset::Bullet,
+                "Quickest check. One line, up to 0.25 seconds per position.",
+            ),
+            (
+                SearchPreset::Blitz,
+                "Quick first move, then a deeper check for up to 0.9 seconds. Focuses on one line.",
+            ),
+            (
+                SearchPreset::TenMinute,
+                "More time to compare two lines. Up to 2.5 seconds per position.",
+            ),
+        ] {
+            let button =
+                egui::Button::selectable(self.settings.search_preset == preset, preset.label());
+            if ui
+                .add_enabled(enabled, button)
+                .on_hover_text(help)
+                .clicked()
+            {
+                self.select_preset(preset);
+            }
+        }
+        if self.settings.search_preset == SearchPreset::Custom {
+            ui.label(
+                egui::RichText::new("Custom active")
+                    .small()
+                    .color(crate::glass::MUTED),
+            )
+            .on_hover_text("Using the search and training controls from Settings.");
+        }
+    }
+
+    fn header_actions(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("Settings")
+            .on_hover_text("Change board behavior or set up a custom search.")
+            .clicked()
+        {
             self.settings_open = true;
-            ui.close_kind(egui::UiKind::Menu);
         }
         if ui
+            .add(egui::Button::selectable(self.capture_first, "Capture"))
+            .on_hover_text("Bring board capture to the top of the workspace.")
+            .clicked()
+        {
+            self.capture_first = !self.capture_first;
+        }
+        ui.menu_button("More", |ui| self.workspace_actions(ui));
+    }
+
+    fn workspace_actions(&mut self, ui: &mut egui::Ui) {
+        if ui
             .add(egui::Button::selectable(self.settings.compact, "Compact"))
+            .on_hover_text("Stack the board and panels in a narrower window.")
             .clicked()
         {
             self.settings.compact = !self.settings.compact;

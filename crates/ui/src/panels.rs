@@ -1,5 +1,6 @@
 use crate::{AnalyzerApp, glass};
 use analyzer_chess::{Game, Position, fen, parse_fen, pv_san};
+use analyzer_storage::SearchPreset;
 use egui::{self, Color32, RichText, Ui};
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -20,6 +21,11 @@ impl AnalyzerApp {
                 let action = if active { "Stop" } else { "Analyze" };
                 if ui
                     .add_enabled(!self.guest(), glass::primary(action))
+                    .on_hover_text(if active {
+                        "Stop the current search."
+                    } else {
+                        "Analyze this position with the selected preset."
+                    })
                     .clicked()
                 {
                     if active {
@@ -30,13 +36,6 @@ impl AnalyzerApp {
                     } else {
                         self.analyze(fen(&self.game.position));
                     }
-                }
-                if ui
-                    .button("Flip")
-                    .on_hover_text("Flip the analysis board")
-                    .clicked()
-                {
-                    self.flipped = !self.flipped;
                 }
                 if ui
                     .add_enabled(
@@ -51,6 +50,10 @@ impl AnalyzerApp {
                     }
                 }
                 ui.menu_button("Board", |ui| {
+                    if ui.button("Flip board").clicked() {
+                        self.flipped = !self.flipped;
+                        ui.close();
+                    }
                     ui.add_enabled_ui(!self.guest(), |ui| {
                         if ui.button("Edit position").clicked() {
                             self.open_editor();
@@ -79,14 +82,11 @@ impl AnalyzerApp {
         glass::card(ui, |ui| {
             let current = fen(&self.game.position);
             let engine_current = self.engine_state.fen == current;
-            let candidate = if engine_current {
-                self.engine_state
-                    .candidates
-                    .iter()
-                    .find(|line| line.multipv == 1)
-            } else {
-                self.evaluations.get(&current)
-            };
+            let searching = engine_current && self.engine_state.searching;
+            let live = engine_current
+                .then(|| crate::hints::primary_line(&self.engine_state))
+                .flatten();
+            let candidate = live.or_else(|| self.evaluations.get(&current));
             let score = candidate.and_then(|line| line.score);
             ui.horizontal(|ui| {
                 ui.label(
@@ -123,18 +123,24 @@ impl AnalyzerApp {
                         );
                     }
                     if let Some(line) = candidate.filter(|line| !line.terminal) {
-                        ui.label(
-                            RichText::new(format!(
-                                "Depth {}  ·  {:.2}M nodes/s",
-                                line.depth,
-                                line.nps as f64 / 1_000_000.0
-                            ))
-                            .size(11.0)
-                            .color(glass::MUTED),
-                        );
+                        let detail = if searching && live.is_some() {
+                            format!("Depth {} · refining…", line.depth)
+                        } else if searching {
+                            format!("Previous depth {} · searching…", line.depth)
+                        } else {
+                            format!("Depth {}", line.depth)
+                        };
+                        ui.label(RichText::new(detail).size(11.0).color(glass::MUTED))
+                            .on_hover_text(if searching {
+                                "This move can change as Stockfish looks further ahead."
+                            } else {
+                                "Search depth reached. It varies with the position and computer."
+                            });
                     } else if candidate.is_none() {
-                        let status = if self.engine_state.searching && engine_current {
-                            "Analyzing position…"
+                        let status = if searching {
+                            "Finding a move…"
+                        } else if engine_current {
+                            self.engine_state.status.as_str()
                         } else {
                             "Ready to analyze"
                         };
@@ -148,7 +154,8 @@ impl AnalyzerApp {
                     .fill(glass::ACCENT),
             )
             .on_hover_text("Evaluation from White’s perspective");
-            if self.settings.limit_strength
+            if self.settings.search_preset == SearchPreset::Custom
+                && self.settings.limit_strength
                 && engine_current
                 && let Some(training) = &self.engine_state.bestmove
             {
@@ -161,31 +168,6 @@ impl AnalyzerApp {
                     );
                 }
             }
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                let mut changed =
-                    glass::toggle(ui, &mut self.settings.limit_strength, "Target Elo").changed();
-                ui.add_enabled_ui(self.settings.limit_strength, |ui| {
-                    let slider = ui
-                        .add(egui::Slider::new(&mut self.settings.elo, 1320..=3190).step_by(10.0))
-                        .on_hover_text("Approximate Stockfish training strength");
-                    changed |= slider.drag_stopped()
-                        || (slider.changed() && !slider.is_pointer_button_down_on());
-                });
-                if changed {
-                    self.save_settings();
-                    if !self.guest() {
-                        self.analyze(current);
-                    }
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                glass::toggle(ui, &mut self.auto_analyze, "Auto-analyze");
-                if glass::toggle(ui, &mut self.settings.show_best_move, "Best move arrow").changed()
-                {
-                    self.save_settings();
-                }
-            });
         });
     }
 
@@ -228,7 +210,8 @@ impl AnalyzerApp {
 
     fn engine_lines(&self, ui: &mut Ui) {
         let current = fen(&self.game.position);
-        let lines = if self.engine_state.fen == current && !self.engine_state.candidates.is_empty()
+        let lines = if self.engine_state.fen == current
+            && crate::hints::primary_line(&self.engine_state).is_some()
         {
             self.engine_state.candidates.as_slice()
         } else {
@@ -418,7 +401,8 @@ impl AnalyzerApp {
                     });
                 }
             });
-        if let Some(position) = inspect {
+        if let Some(position) = inspect.filter(|_| !self.guest()) {
+            self.review.clear();
             self.analyze(position);
         }
         ui.horizontal(|ui| {

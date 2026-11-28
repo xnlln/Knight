@@ -8,24 +8,31 @@ reads a chessboard and follows legal moves.
 
 1. Download **Knight-windows-x64.zip** from the [latest release](https://github.com/xnlln/Knight/releases/latest).
 2. Extract the whole ZIP into a folder. Keep `resources` next to `chess-analyzer.exe`.
-3. Open **chess-analyzer.exe**. Play a move on the board or click **Analyze**.
+3. Open **chess-analyzer.exe**. Choose a search preset in the header or play a
+   move on the board to analyze it with the selected preset.
 
 The portable build requires Windows 11 x64 and an OpenGL-capable graphics
 driver. Screen capture also uses Direct3D 11 and Windows Graphics Capture.
 Stockfish 19 is included in the ZIP. The app launches it from
 `resources/stockfish/stockfish.exe`; if the engine is missing, re-extract the
-whole archive or set the engine path under **Settings**.
+whole archive or set the engine path under **Settings → Advanced**.
 
-For quick casual practice, start with **Target Elo 1500**, **4 threads**,
-**128 MB hash**, **depth 18**, **Multi-PV 1**, and **750 ms**. The Elo limit
-controls the training move. Turn it off for full-strength analysis.
+| Preset | Search per position | Candidate lines |
+| --- | ---: | ---: |
+| Bullet | Up to 250 ms | 1 |
+| Blitz (default) | Up to 900 ms | 1 |
+| 10 min | Up to 2.5 seconds | 2 |
+
+These are analysis presets for practice and review. Knight shows an early move,
+then updates it as Stockfish searches deeper. Reached depth varies with the
+position and hardware. Hover over any preset to see what it does.
 
 ## Analyze a position
 
-The board toolbar contains Analyze, Flip, Undo and the Board menu. Use the
-inspector tabs for engine lines, move history and FEN/PGN. The **Capture**
-tab moves screen capture to the top of the inspector. **Compact** stacks the
-workspace in a narrower window. The app embeds Inter for interface text.
+The board toolbar contains Analyze/Stop, Undo and the Board menu, which includes
+**Flip board**. Use the inspector tabs for engine lines, move history and FEN/PGN.
+**Capture** brings screen capture to the top of the workspace. **More → Compact**
+stacks the workspace in a narrower window. The app embeds Inter for interface text.
 
 - Click a piece and its legal destination, or drag and drop it. Promotion opens a
   choice dialog. Castling uses the king's standard destination square.
@@ -36,14 +43,12 @@ workspace in a narrower window. The app embeds Inter for interface text.
   g8 → f6**, so SAN knowledge is optional. These guides follow board orientation
   and are drawn only from legal analysis for the displayed position. They always
   show the primary best move, even when the lower-Elo training choice differs.
-- Use **Analyze** for a bounded search. **Auto-analyze** analyzes each new board.
-  **Stop** cancels analysis. Settings control threads, hash, Multi-PV, depth and time;
-  search stops at whichever depth/time limit is reached first.
-- **Target Elo** above the board selects Stockfish's approximate training target,
-  1320–3190. Disable it for **Full strength**. The setting sends `UCI_Elo` and
-  `UCI_LimitStrength` to the actual engine and is saved locally. The chosen
-  **Training move** comes from Stockfish's `bestmove`; the candidate list and its
-  scores remain engine analysis. An Elo target is not a guaranteed rating.
+- **Analyze** starts a search. **Settings → Auto-analyze** does this when the
+  board changes. **Stop** cancels the current search.
+- **Settings → Custom search & training** contains manual search limits and
+  the optional **Target Elo** control (1320–3190). Choose **Use Custom** to
+  apply them. With the Elo limit on, Stockfish can choose a different training
+  move. The arrow and scores show the strongest analysis line.
 - Scores are always from White's perspective. `M3` means White has a forced mate
   in three; `M-3` means Black does. Terminal results display as game results and
   are derived from rules, without inventing a search depth.
@@ -93,7 +98,7 @@ permission or security settings are modified by the application.
 
 ## Share analysis
 
-Open **Share**, enter an address and an 8+ character session key, and
+Open **More → Share**, enter an address and an 8+ character session key, and
 confirm participant consent. The host controls the board; one guest follows the
 position, complete move history, visible engine-active flag and finished candidate
 moves. Both participants see connection status. Disconnect returns to local mode.
@@ -115,7 +120,7 @@ reconnect. The host accepts a new guest after disconnection.
 - `recognition.json`: calibrated theme templates.
 - `history.db`: SQLite position history and finished primary evaluations.
 
-Saved positions can be reopened from the header. The current game mainline is not
+Saved positions can be reopened from **More → Saved**. The current game mainline is not
 automatically restored on launch; export PGN to keep it. No data is sent anywhere
 unless you explicitly create or join a shared session.
 

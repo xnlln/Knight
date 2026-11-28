@@ -1,4 +1,7 @@
 engine_path = "resources/stockfish/stockfish.exe"
+search_preset = "blitz"
+auto_analyze = true
+# Manual search limits apply when search_preset = "custom".
 threads = 4
 hash_mb = 128
 depth = 22

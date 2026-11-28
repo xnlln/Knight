@@ -1,5 +1,6 @@
-use crate::{AnalyzerApp, board::draw_piece};
+use crate::{AnalyzerApp, board::draw_piece, glass};
 use analyzer_chess::{Piece, Position, Square, fen};
+use analyzer_storage::SearchPreset;
 use egui::{self, Color32, RichText};
 impl AnalyzerApp {
     pub(crate) fn save_settings(&mut self) {
@@ -9,6 +10,9 @@ impl AnalyzerApp {
             .save(&analyzer_storage::data_dir().join("settings.toml"))
         {
             self.notice = e.to_string();
+        }
+        if !self.thresholds.valid() {
+            return;
         }
         match toml::to_string_pretty(&self.thresholds) {
             Ok(s) => {
@@ -26,30 +30,132 @@ impl AnalyzerApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("Engine & recognition settings").open(&mut open).default_width(460.0).show(ctx,|ui|{
-            ui.label(RichText::new("Stockfish NNUE").strong());ui.label("Executable path");ui.text_edit_singleline(&mut self.settings.engine_path);
-            ui.checkbox(&mut self.settings.limit_strength,"Limit training strength");
-            ui.add_enabled(self.settings.limit_strength,egui::Slider::new(&mut self.settings.elo,1320..=3190).text("Target Elo"));
-            ui.label(RichText::new("Approximate Stockfish training target. Disable for full strength. Also available above the board.").small());
-            ui.label(RichText::new(format!("{} logical CPUs detected",std::thread::available_parallelism().map_or(1,|n|n.get()))).small());
-            ui.add(egui::Slider::new(&mut self.settings.threads,1..=64).text("Threads"));
-            ui.add(egui::Slider::new(&mut self.settings.hash_mb,16..=4096).logarithmic(true).text("Hash MB"));
-            ui.add(egui::Slider::new(&mut self.settings.depth,1..=60).text("Maximum depth"));
-            ui.add(egui::Slider::new(&mut self.settings.multipv,1..=10).text("Multi-PV"));
-            ui.add(egui::Slider::new(&mut self.settings.time_ms,100..=60000).logarithmic(true).text("Maximum search ms"));
-            ui.label(RichText::new("Search stops at the first depth or time limit. Settings apply on the next search.").small());
-            ui.separator();ui.label(RichText::new("Capture & recognition").strong());
-            ui.add(egui::Slider::new(&mut self.settings.capture_fps,1..=30).text("Capture FPS"));
-            ui.add(egui::Slider::new(&mut self.settings.confidence,0.75..=0.999).text("Minimum confidence"));
-            if ui.button("Reset recognition calibration").clicked(){if let Ok(mut bank)=self.recognizer.bank.lock(){*bank=analyzer_recognition::Recognizer::default();let _=bank.save(&analyzer_storage::data_dir().join("recognition.json"));}self.recognition_enabled=false;self.recognition_status="Calibration cleared".into();}
-            egui::CollapsingHeader::new("Move classification thresholds").show(ui,|ui|{
-                ui.label("Expected-score loss, from the mover's perspective. These are heuristic training labels, not an engine win-probability model.");
-                ui.add(egui::Slider::new(&mut self.thresholds.excellent,0.0..=0.10).text("Excellent ≤"));ui.add(egui::Slider::new(&mut self.thresholds.good,0.0..=0.20).text("Good ≤"));ui.add(egui::Slider::new(&mut self.thresholds.inaccuracy,0.0..=0.40).text("Inaccuracy ≤"));ui.add(egui::Slider::new(&mut self.thresholds.mistake,0.0..=0.60).text("Mistake ≤"));ui.add(egui::Slider::new(&mut self.thresholds.logistic_scale_cp,50.0..=1000.0).text("Logistic CP scale"));
-                if !self.thresholds.valid(){ui.colored_label(Color32::LIGHT_RED,"Thresholds must increase from Excellent to Mistake.");}
+        let mut apply_custom = false;
+        let mut done = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .auto_sized()
+            .default_width(350.0)
+            .max_height((ctx.content_rect().height() - 90.0).clamp(240.0, 550.0))
+            .collapsible(false)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                glass::toggle(ui, &mut self.settings.auto_analyze, "Auto-analyze")
+                    .on_hover_text("Start a search when the board changes, including after a captured move.");
+                glass::toggle(ui, &mut self.settings.show_best_move, "Best move arrow")
+                    .on_hover_text("Mark the piece to move and its destination on the board.");
+
+                ui.separator();
+                egui::CollapsingHeader::new("Custom search & training").show(ui, |ui| {
+                    apply_custom = self.custom_search_controls(ui);
+                }).header_response.on_hover_text("Fine-tune Stockfish or limit training strength. Bullet, Blitz and 10 min use their own search limits.");
+                egui::CollapsingHeader::new("Advanced").show(ui, |ui| {
+                    self.advanced_controls(ui);
+                }).header_response.on_hover_text("Change the Stockfish executable, capture tuning or move-grading thresholds.");
+
+                if ui.add_enabled(self.thresholds.valid(), glass::primary("Done"))
+                    .on_hover_text("Save changes and close Settings.")
+                    .clicked()
+                {
+                    self.save_settings();
+                    done = true;
+                }
             });
-            if ui.add_enabled(self.thresholds.valid(),egui::Button::new("Save settings")).clicked(){self.save_settings();self.notice="Settings saved".into();}
-        });
-        self.settings_open = open;
+        if apply_custom {
+            self.select_preset(SearchPreset::Custom);
+            self.settings_open = false;
+        } else {
+            self.settings_open = open && !done;
+        }
+    }
+
+    fn custom_search_controls(&mut self, ui: &mut egui::Ui) -> bool {
+        glass::toggle(
+            ui,
+            &mut self.settings.limit_strength,
+            "Limit training strength",
+        )
+        .on_hover_text("Let Stockfish pick a weaker move for practice. This can slow down search.");
+        ui.add_enabled(
+            self.settings.limit_strength,
+            egui::Slider::new(&mut self.settings.elo, 1320..=3190)
+                .step_by(10.0)
+                .text("Target Elo"),
+        )
+        .on_hover_text("Approximate strength of the training move. The best-move arrow still shows the top analysis line.")
+        .on_disabled_hover_text("Turn on the training strength limit to set a target.");
+        ui.add(egui::Slider::new(&mut self.settings.threads, 1..=64).clamping(egui::SliderClamping::Edits).text("CPU threads"))
+            .on_hover_text("How many threads Stockfish can use. More can search deeper and leave less CPU for the rest of your PC.");
+        ui.add(
+            egui::Slider::new(&mut self.settings.hash_mb, 16..=4096)
+                .clamping(egui::SliderClamping::Edits)
+                .logarithmic(true)
+                .text("Search memory (MB)"),
+        )
+        .on_hover_text("RAM reserved to reuse positions Stockfish has already searched.");
+        ui.add(egui::Slider::new(&mut self.settings.depth, 1..=100).text("Depth limit"))
+            .on_hover_text("Stop once this depth is reached or the time limit expires.");
+        ui.add(
+            egui::Slider::new(&mut self.settings.time_ms, 100..=300_000)
+                .logarithmic(true)
+                .text("Time limit (ms)"),
+        )
+        .on_hover_text("Search budget per position. 1,000 milliseconds equals one second.");
+        ui.add(egui::Slider::new(&mut self.settings.multipv, 1..=10).text("Candidate lines"))
+            .on_hover_text(
+                "One line focuses on finding the strongest move. More lines compare alternatives.",
+            );
+        ui.add_enabled(
+            !self.guest() && self.thresholds.valid(),
+            glass::primary("Use Custom"),
+        )
+        .on_hover_text("Save these controls and analyze the current board with them.")
+        .clicked()
+    }
+
+    fn advanced_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label("Stockfish executable");
+        ui.text_edit_singleline(&mut self.settings.engine_path)
+            .on_hover_text("Path to the UCI engine. Use the bundled Stockfish unless you installed a different build.");
+        ui.separator();
+        ui.add(egui::Slider::new(&mut self.settings.capture_fps, 1..=30).text("Capture FPS"))
+            .on_hover_text(
+                "How often Knight samples the screen. Changes apply when capture restarts.",
+            );
+        ui.add(
+            egui::Slider::new(&mut self.settings.confidence, 0.75..=0.999)
+                .text("Recognition confidence"),
+        )
+        .on_hover_text("Higher values ask for a clearer match before following a move.");
+        if ui
+            .button("Reset board calibration")
+            .on_hover_text("Remove the saved piece theme and stop following the captured board.")
+            .clicked()
+        {
+            self.use_recognizer(analyzer_recognition::Recognizer::default());
+            if let Ok(bank) = self.recognizer.bank.lock()
+                && let Err(error) =
+                    bank.save(&analyzer_storage::data_dir().join("recognition.json"))
+            {
+                self.notice = error.to_string();
+            }
+            self.recognition_enabled = false;
+            self.recognition_status = "Calibration cleared".into();
+        }
+        egui::CollapsingHeader::new("Move grading").show(ui, |ui| {
+            ui.add(egui::Slider::new(&mut self.thresholds.excellent, 0.0..=0.10).text("Excellent ≤"));
+            ui.add(egui::Slider::new(&mut self.thresholds.good, 0.0..=0.20).text("Good ≤"));
+            ui.add(egui::Slider::new(&mut self.thresholds.inaccuracy, 0.0..=0.40).text("Inaccuracy ≤"));
+            ui.add(egui::Slider::new(&mut self.thresholds.mistake, 0.0..=0.60).text("Mistake ≤"));
+            ui.add(egui::Slider::new(&mut self.thresholds.logistic_scale_cp, 50.0..=1000.0).text("Logistic CP scale"))
+                .on_hover_text("Controls how changes in the engine score affect the move grade.");
+        }).header_response.on_hover_text("Maximum estimated score loss for each grade, from the moving player's perspective.");
+        if !self.thresholds.valid() {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                "Thresholds must increase from Excellent to Mistake.",
+            );
+        }
     }
     pub(crate) fn open_editor(&mut self) {
         for i in 0..64 {

@@ -5,7 +5,7 @@ use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, watch},
+    sync::watch,
     time::{Duration, timeout},
 };
 
@@ -153,13 +153,21 @@ pub struct State {
     pub bestmove: Option<String>,
     pub generation: u64,
 }
+#[derive(Clone)]
 enum Request {
-    Analyze { fen: String, options: Options },
-    Stop,
+    Analyze {
+        fen: String,
+        options: Options,
+        generation: u64,
+    },
+    Stop {
+        generation: u64,
+    },
 }
 pub struct Client {
-    tx: mpsc::Sender<Request>,
+    tx: watch::Sender<Request>,
     state: watch::Receiver<State>,
+    generation: u64,
 }
 impl Default for Client {
     fn default() -> Self {
@@ -168,7 +176,10 @@ impl Default for Client {
 }
 impl Client {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel(2);
+        Self::with_update_callback(|| {})
+    }
+    pub fn with_update_callback(on_update: impl Fn() + Send + 'static) -> Self {
+        let (tx, rx) = watch::channel(Request::Stop { generation: 0 });
         let (state_tx, state) = watch::channel(State {
             status: "Engine idle".into(),
             ..State::default()
@@ -176,33 +187,48 @@ impl Client {
         std::thread::Builder::new()
             .name("uci-runtime".into())
             .spawn(move || {
+                let publish = |state| {
+                    let _ = state_tx.send(state);
+                    on_update();
+                };
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(worker(rx, state_tx)),
-                    Err(e) => {
-                        let _ = state_tx.send(State {
-                            status: format!("Cannot start engine runtime: {e}"),
-                            ..State::default()
-                        });
-                    }
+                    Ok(rt) => rt.block_on(worker(rx, publish)),
+                    Err(e) => publish(State {
+                        status: format!("Cannot start engine runtime: {e}"),
+                        ..State::default()
+                    }),
                 }
             })
             .ok();
-        Self { tx, state }
+        Self {
+            tx,
+            state,
+            generation: 0,
+        }
     }
-    pub fn analyze(&self, fen: String, options: Options) -> Result<(), String> {
+    pub fn analyze(&mut self, fen: String, options: Options) -> Result<u64, String> {
         parse_fen(&fen).map_err(|e| e.to_string())?;
         validate_options(&options)?;
+        let generation = self.generation + 1;
         self.tx
-            .try_send(Request::Analyze { fen, options })
-            .map_err(|e| format!("Engine command queue: {e}"))
+            .send(Request::Analyze {
+                fen,
+                options,
+                generation,
+            })
+            .map_err(|_| "Engine worker is unavailable".to_owned())?;
+        self.generation = generation;
+        Ok(generation)
     }
     pub fn stop(&self) -> Result<(), String> {
         self.tx
-            .try_send(Request::Stop)
-            .map_err(|e| format!("Engine command queue: {e}"))
+            .send(Request::Stop {
+                generation: self.generation,
+            })
+            .map_err(|_| "Engine worker is unavailable".to_owned())
     }
     pub fn state(&self) -> State {
         self.state.borrow().clone()
@@ -246,6 +272,7 @@ struct Engine {
     lines: Lines<BufReader<ChildStdout>>,
     name: String,
     path: String,
+    applied: Option<Options>,
 }
 impl Engine {
     async fn launch(path: &str) -> EngineResult<Self> {
@@ -267,11 +294,10 @@ impl Engine {
             lines: BufReader::new(stdout).lines(),
             name: "UCI engine".into(),
             path: path.into(),
+            applied: None,
         };
         engine.send("uci").await?;
         engine.wait_for("uciok", 5000).await?;
-        engine.send("isready").await?;
-        engine.wait_for("readyok", 5000).await?;
         Ok(engine)
     }
     async fn send(&mut self, s: &str) -> EngineResult<()> {
@@ -305,26 +331,41 @@ impl Engine {
         .map_err(|_| format!("Engine timed out waiting for {token}"))?
     }
     async fn prepare(&mut self, fen: &str, o: &Options) -> EngineResult<()> {
-        for command in strength_commands(o.elo) {
-            self.send(&command).await?;
+        let previous = self.applied.as_ref();
+        let threads_changed = previous.is_none_or(|p| p.threads != o.threads);
+        let hash_changed = previous.is_none_or(|p| p.hash_mb != o.hash_mb);
+        let multipv_changed = previous.is_none_or(|p| p.multipv != o.multipv);
+        let strength_changed = previous.is_none_or(|p| p.elo != o.elo);
+        // Setting Threads or Hash again rebuilds Stockfish's search cache.
+        if threads_changed {
+            self.send(&format!("setoption name Threads value {}", o.threads))
+                .await?;
         }
-        self.send(&format!("setoption name Threads value {}", o.threads))
-            .await?;
-        self.send(&format!("setoption name Hash value {}", o.hash_mb))
-            .await?;
-        self.send(&format!("setoption name MultiPV value {}", o.multipv))
-            .await?;
-        self.send("isready").await?;
-        self.wait_for("readyok", 5000).await?;
+        if hash_changed {
+            self.send(&format!("setoption name Hash value {}", o.hash_mb))
+                .await?;
+        }
+        if multipv_changed {
+            self.send(&format!("setoption name MultiPV value {}", o.multipv))
+                .await?;
+        }
+        if strength_changed {
+            for command in strength_commands(o.elo) {
+                self.send(&command).await?;
+            }
+        }
+        if threads_changed || hash_changed || multipv_changed || strength_changed {
+            self.send("isready").await?;
+            self.wait_for("readyok", 5000).await?;
+            self.applied = Some(o.clone());
+        }
         self.send(&format!("position fen {fen}")).await?;
         self.send(&format!("go depth {} movetime {}", o.depth, o.time_ms))
             .await
     }
     async fn stop_search(&mut self) -> EngineResult<()> {
         self.send("stop").await?;
-        self.wait_for("bestmove", 3000).await?;
-        self.send("isready").await?;
-        self.wait_for("readyok", 3000).await
+        self.wait_for("bestmove", 3000).await
     }
     async fn shutdown(&mut self) {
         let _ = self.send("quit").await;
@@ -337,26 +378,38 @@ impl Engine {
         let _ = self.child.wait().await;
     }
 }
-async fn worker(mut rx: mpsc::Receiver<Request>, tx: watch::Sender<State>) {
+async fn worker(mut rx: watch::Receiver<Request>, publish: impl Fn(State)) {
     let mut engine: Option<Engine> = None;
-    let mut pending = None;
-    let mut generation = 0;
-    loop {
-        let request = match pending.take() {
-            Some(r) => Some(r),
-            None => rx.recv().await,
-        };
-        let Some(request) = request else {
+    let mut pending = false;
+    let mut observed_generation = 0;
+    'requests: loop {
+        if !pending && rx.changed().await.is_err() {
             break;
+        }
+        pending = false;
+        let (fen, options, generation) = match rx.borrow_and_update().clone() {
+            Request::Analyze {
+                fen,
+                options,
+                generation,
+            } => (fen, options, generation),
+            Request::Stop { generation } => {
+                if generation > observed_generation {
+                    observed_generation = generation;
+                    publish(State {
+                        generation,
+                        status: "Search stopped".into(),
+                        ..State::default()
+                    });
+                }
+                continue;
+            }
         };
-        let Request::Analyze { fen, options } = request else {
-            continue;
-        };
+        observed_generation = generation;
         let pos = match parse_fen(&fen) {
             Ok(p) => p,
             Err(_) => continue,
         };
-        generation += 1;
         let mut state = State {
             fen: fen.clone(),
             status: "Starting engine".into(),
@@ -364,7 +417,7 @@ async fn worker(mut rx: mpsc::Receiver<Request>, tx: watch::Sender<State>) {
             searching: true,
             ..State::default()
         };
-        let _ = tx.send(state.clone());
+        publish(state.clone());
         if pos.is_checkmate() || pos.is_stalemate() || pos.is_insufficient_material() {
             state.searching = false;
             state.status = "Search complete".into();
@@ -379,7 +432,7 @@ async fn worker(mut rx: mpsc::Receiver<Request>, tx: watch::Sender<State>) {
                 score: Some(score),
                 ..Info::default()
             });
-            let _ = tx.send(state);
+            publish(state);
             continue;
         }
         if engine.as_ref().is_some_and(|e| e.path != options.path)
@@ -393,56 +446,79 @@ async fn worker(mut rx: mpsc::Receiver<Request>, tx: watch::Sender<State>) {
                 Err(e) => {
                     state.status = e;
                     state.searching = false;
-                    let _ = tx.send(state);
+                    publish(state);
                     continue;
                 }
             }
         }
-        let Some(e) = engine.as_mut() else {
+        if rx.has_changed().unwrap_or(false) {
+            state.searching = false;
+            state.status = "Search stopped".into();
+            publish(state);
             continue;
-        };
+        }
+        let e = engine.as_mut().expect("running engine");
         state.engine_name = e.name.clone();
         if let Err(err) = e.prepare(&fen, &options).await {
             state.status = err;
             state.searching = false;
-            let _ = tx.send(state);
+            publish(state);
             if let Some(mut e) = engine.take() {
                 e.shutdown().await;
             }
             continue;
         }
-        state.searching = true;
         state.status = "Analysis active".into();
-        let _ = tx.send(state.clone());
+        publish(state.clone());
         let deadline = tokio::time::sleep(Duration::from_millis(options.time_ms + 15_000));
         tokio::pin!(deadline);
         let outcome: EngineResult<()> = loop {
             tokio::select! {
-                request=rx.recv()=>{
-                    match request{Some(r)=>{pending=Some(r);break e.stop_search().await;},None=>{let _=e.stop_search().await;break Err("Engine worker closed".into());}}
+                biased;
+                request = rx.changed() => {
+                    if request.is_err() {
+                        break 'requests;
+                    }
+                    pending = true;
+                    break e.stop_search().await;
                 }
-                line=e.lines.next_line()=>{
-                    match line{
-                        Ok(Some(line))=>{
-                            if line.len()>65536{break Err("Engine output exceeds line limit".into());}
-                            if line.starts_with("bestmove "){state.bestmove=line.split_whitespace().nth(1).filter(|m|*m!="(none)"&&*m!="0000").map(str::to_owned);break Ok(());}
-                            if let Some(info)=parse_info(&line,pos.turn()){
-                                if info.multipv>options.multipv{continue;}
-                                if let Some(slot)=state.candidates.iter_mut().find(|p|p.multipv==info.multipv){*slot=info;}else{state.candidates.push(info);state.candidates.sort_by_key(|p|p.multipv);}
-                                let _=tx.send(state.clone());
+                _ = &mut deadline => {
+                    break Err("Engine exceeded search deadline; process terminated".into());
+                }
+                line = e.lines.next_line() => {
+                    let line = match line {
+                        Ok(Some(line)) => line,
+                        Ok(None) => break Err("Engine crashed or closed stdout; Analyze will restart it".into()),
+                        Err(err) => break Err(format!("Engine read: {err}")),
+                    };
+                    if line.len() > 65536 {
+                        break Err("Engine output exceeds line limit".into());
+                    }
+                    if let Some(bestmove) = line.strip_prefix("bestmove ") {
+                        state.bestmove = bestmove.split_whitespace().next()
+                            .filter(|m| *m != "(none)" && *m != "0000")
+                            .map(str::to_owned);
+                        break Ok(());
+                    }
+                    if let Some(info) = parse_info(&line, pos.turn()).filter(|i| i.multipv <= options.multipv) {
+                        if let Some(slot) = state.candidates.iter_mut().find(|p| p.multipv == info.multipv) {
+                            if info.bound && !slot.bound {
+                                continue;
                             }
+                            *slot = info;
+                        } else {
+                            state.candidates.push(info);
+                            state.candidates.sort_by_key(|p| p.multipv);
                         }
-                        Ok(None)=>break Err("Engine crashed or closed stdout; Analyze will restart it".into()),
-                        Err(err)=>break Err(format!("Engine read: {err}")),
+                        publish(state.clone());
                     }
                 }
-                _=&mut deadline=>{break Err("Engine exceeded search deadline; process terminated".into());}
             }
         };
         state.searching = false;
         match outcome {
             Ok(()) => {
-                state.status = if pending.is_some() {
+                state.status = if pending {
                     "Search stopped".into()
                 } else {
                     "Search complete".into()
@@ -455,7 +531,7 @@ async fn worker(mut rx: mpsc::Receiver<Request>, tx: watch::Sender<State>) {
                 }
             }
         }
-        let _ = tx.send(state);
+        publish(state);
     }
     if let Some(mut e) = engine {
         e.shutdown().await;
@@ -497,7 +573,7 @@ mod tests {
     #[test]
     #[ignore = "requires STOCKFISH_PATH pointing to a real UCI executable"]
     fn real_elo_targets_and_full_strength() {
-        let client = Client::new();
+        let mut client = Client::new();
         let fen = analyzer_chess::fen(&Chess::default());
         for (i, elo) in [Some(1320), Some(1800), Some(3190), None]
             .into_iter()
@@ -567,7 +643,7 @@ mod tests {
     }
     #[test]
     fn reject_injected_fen() {
-        let c = Client::new();
+        let mut c = Client::new();
         assert!(
             c.analyze(
                 "position startpos\ngo infinite".into(),
@@ -586,7 +662,7 @@ mod tests {
     }
     #[test]
     fn terminal_scores_do_not_launch_an_engine() {
-        let c = Client::new();
+        let mut c = Client::new();
         c.analyze(
             "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1".into(),
             Options {
@@ -615,7 +691,7 @@ mod tests {
     }
     #[test]
     fn missing_engine_reports_error() {
-        let c = Client::new();
+        let mut c = Client::new();
         c.analyze(
             analyzer_chess::fen(&Chess::default()),
             Options {
@@ -643,7 +719,7 @@ mod tests {
     #[test]
     #[ignore = "requires STOCKFISH_PATH pointing to a real UCI executable"]
     fn real_stockfish() {
-        let c = Client::new();
+        let mut c = Client::new();
         let path = std::env::var("STOCKFISH_PATH").expect("STOCKFISH_PATH");
         let options = Options {
             path,
@@ -691,7 +767,7 @@ mod tests {
         let mut long = options.clone();
         long.depth = 90;
         long.time_ms = 60_000;
-        c.analyze(fen.clone(), long).unwrap();
+        c.analyze(fen.clone(), long.clone()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while c.state().generation < 3 || c.state().candidates.is_empty() {
             assert!(std::time::Instant::now() < deadline);
@@ -703,13 +779,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(c.state().status, "Search stopped");
-        c.analyze(next.into(), options).unwrap();
+        c.analyze(next.into(), options.clone()).unwrap();
         while c.state().generation < 4 || c.state().searching {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(c.state().status, "Search complete");
         assert_eq!(c.state().fen, next);
+
+        let mut last_generation = 0;
+        for i in 0..24 {
+            let position = if i % 2 == 0 { next } else { &fen };
+            last_generation = c.analyze(position.to_string(), options.clone()).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = c.state();
+            if state.generation == last_generation && !state.searching {
+                assert_eq!(state.status, "Search complete");
+                assert_eq!(state.fen, fen);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let canceled = c.analyze(next.into(), long).unwrap();
+        c.stop().unwrap();
+        while c.state().generation < canceled || c.state().searching {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(c.state().status, "Search stopped");
     }
     use analyzer_chess::Chess;
     #[test]

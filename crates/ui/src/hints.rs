@@ -13,9 +13,16 @@ pub(crate) struct MoveHint {
     pub instruction: String,
 }
 
+pub(crate) fn primary_line(state: &State) -> Option<&Info> {
+    state
+        .candidates
+        .iter()
+        .find(|line| line.multipv == 1 && (!state.searching || (line.depth >= 6 && !line.bound)))
+}
+
 pub(crate) fn best_hint(pos: &Chess, state: &State, cached: Option<&Info>) -> Option<MoveHint> {
     let info = if state.fen == fen(pos) {
-        state.candidates.iter().find(|i| i.multipv == 1)
+        primary_line(state).or(cached)
     } else {
         cached
     }?;
@@ -175,5 +182,22 @@ mod tests {
         let mut s = state(&p, "e2e4");
         s.bestmove = Some("a2a3".into());
         assert_eq!(best_hint(&p, &s, None).unwrap().from, Square::E2);
+    }
+
+    #[test]
+    fn live_hint_waits_for_an_early_exact_line() {
+        let pos = Chess::default();
+        let mut s = state(&pos, "e2e4");
+        s.searching = true;
+        s.candidates[0].depth = 5;
+        assert!(best_hint(&pos, &s, None).is_none());
+        s.candidates[0].depth = 6;
+        s.candidates[0].bound = true;
+        assert!(best_hint(&pos, &s, None).is_none());
+        s.candidates[0].bound = false;
+        assert_eq!(best_hint(&pos, &s, None).unwrap().to, Square::E4);
+        s.candidates[0].depth = 1;
+        s.searching = false;
+        assert!(best_hint(&pos, &s, None).is_some());
     }
 }

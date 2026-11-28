@@ -223,7 +223,6 @@ impl AnalyzerApp {
         self.orientation = if self.reader.white_bottom { 1 } else { 2 };
         self.flipped = !self.reader.white_bottom;
         self.recognition_enabled = live;
-        self.auto_analyze = true;
         self.tracking_lost = false;
         self.recognition_status = if live {
             "Board linked. Following moves.".into()
