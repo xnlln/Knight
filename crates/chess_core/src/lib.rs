@@ -2,7 +2,7 @@
 pub use shakmaty::{
     Board, CastlingMode, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square,
 };
-use shakmaty::{fen::Fen, san::SanPlus, uci::UciMove};
+use shakmaty::{File, FromSetup, fen::Fen, san::SanPlus, uci::UciMove};
 mod pgn;
 pub use pgn::import_pgn;
 
@@ -50,17 +50,23 @@ pub fn pv_san(start: &Chess, moves: &[String]) -> String {
 }
 pub fn destination(m: Move) -> Square {
     if let Move::Castle { king, rook } = m {
-        Square::from_coords(
-            if rook.file() > king.file() {
-                shakmaty::File::G
-            } else {
-                shakmaty::File::C
-            },
-            king.rank(),
-        )
+        castling_destinations(king, rook).0
     } else {
         m.to()
     }
+}
+
+pub fn castling_destinations(king: Square, rook: Square) -> (Square, Square) {
+    let (king_file, rook_file) = if rook.file() > king.file() {
+        (File::G, File::F)
+    } else {
+        (File::C, File::D)
+    };
+    let rank = king.rank();
+    (
+        Square::from_coords(king_file, rank),
+        Square::from_coords(rook_file, rank),
+    )
 }
 
 #[derive(Clone)]
@@ -76,6 +82,8 @@ pub struct Game {
     pub initial: String,
     pub moves: Vec<Entry>,
     keys: Vec<String>,
+    // Only used by capture to recognize otherwise unrecorded castling rights.
+    tracking_position: Option<Chess>,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -91,7 +99,19 @@ impl Game {
             initial,
             moves: Vec::new(),
             keys: vec![key],
+            tracking_position: None,
         }
+    }
+    pub fn from_observed_position(position: Chess) -> Self {
+        let possible = with_possible_castling(&position);
+        let mut game = Self::from_position(position);
+        if possible.castles().castling_rights() != game.position.castles().castling_rights() {
+            game.tracking_position = Some(possible);
+        }
+        game
+    }
+    pub fn tracking_position(&self) -> &Chess {
+        self.tracking_position.as_ref().unwrap_or(&self.position)
     }
     pub fn set_fen(&mut self, text: &str) -> Result<(), Error> {
         *self = Self::from_position(parse_fen(text)?);
@@ -108,6 +128,9 @@ impl Game {
         let before = fen(&self.position);
         let san = SanPlus::from_move(self.position.clone(), m).to_string();
         self.position.play_unchecked(m);
+        if let Some(possible) = &mut self.tracking_position {
+            possible.play_unchecked(m);
+        }
         self.moves.push(Entry {
             san,
             uci: uci(m),
@@ -117,9 +140,43 @@ impl Game {
         self.keys.push(repetition_key(&self.position));
         Ok(())
     }
+    pub fn play_captured(&mut self, m: Move) -> Result<(), Error> {
+        if let Move::Castle { rook, .. } = m
+            && !self.position.castles().castling_rights().contains(rook)
+            && self
+                .tracking_position
+                .as_ref()
+                .is_some_and(|p| p.is_legal(m))
+        {
+            // The castle establishes this one historical right. Replay from
+            // the corrected FEN so Undo, PGN and shared snapshots remain legal.
+            let mut setup = parse_fen(&self.initial)?.to_setup(EnPassantMode::Always);
+            setup.castling_rights.add(rook);
+            let initial = Chess::from_setup(setup, CastlingMode::Standard)
+                .map_err(|e| Error(e.to_string()))?;
+            let mut replay = Self::from_observed_position(initial);
+            for entry in &self.moves {
+                replay.play_uci(&entry.uci)?;
+            }
+            replay.play(m)?;
+            *self = replay;
+            return Ok(());
+        }
+        self.play(m)
+    }
     pub fn undo(&mut self) -> Result<(), Error> {
-        if let Some(e) = self.moves.pop() {
-            self.position = parse_fen(&e.before)?;
+        if let Some(e) = self.moves.last() {
+            let previous = parse_fen(&e.before)?;
+            if self.tracking_position.is_some() {
+                let mut possible = with_possible_castling(&parse_fen(&self.initial)?);
+                for entry in &self.moves[..self.moves.len() - 1] {
+                    let m = parse_move(&possible, &entry.uci)?;
+                    possible.play_unchecked(m);
+                }
+                self.tracking_position = Some(possible);
+            }
+            self.position = previous;
+            self.moves.pop();
             self.keys.pop();
         }
         Ok(())
@@ -182,6 +239,24 @@ impl Game {
         text
     }
 }
+
+fn with_possible_castling(position: &Chess) -> Chess {
+    let mut setup = position.to_setup(EnPassantMode::Always);
+    for color in [Color::White, Color::Black] {
+        let rank = color.backrank();
+        if setup.board.piece_at(Square::from_coords(File::E, rank)) != Some(Role::King.of(color)) {
+            continue;
+        }
+        for file in [File::A, File::H] {
+            let rook = Square::from_coords(file, rank);
+            if setup.board.piece_at(rook) == Some(Role::Rook.of(color)) {
+                setup.castling_rights.add(rook);
+            }
+        }
+    }
+    Chess::from_setup(setup, CastlingMode::Standard).unwrap_or_else(|_| position.clone())
+}
+
 fn repetition_key(pos: &Chess) -> String {
     fen(pos)
         .split_whitespace()
@@ -217,6 +292,43 @@ mod tests {
             Role::Rook
         );
         assert_eq!(g.moves[0].san, "O-O");
+    }
+    #[test]
+    fn observed_castle_repairs_only_the_confirmed_right_and_replays_history() {
+        let position = parse_fen("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R w - - 0 1").unwrap();
+        for (uci, san, right) in [("e8g8", "O-O", "k"), ("e8c8", "O-O-O", "q")] {
+            let mut game = Game::from_observed_position(position.clone());
+            game.play_uci("b2b3").unwrap();
+            assert!(parse_move(&game.position, uci).is_err());
+            let castle = parse_move(game.tracking_position(), uci).unwrap();
+            game.play_captured(castle).unwrap();
+            assert_eq!(game.moves[1].san, san);
+            assert_eq!(game.initial.split_whitespace().nth(2), Some(right));
+            assert_eq!(game.moves[1].before.split_whitespace().nth(2), Some(right));
+            assert_eq!(
+                fen(&import_pgn(&game.pgn()).unwrap().position),
+                fen(&game.position)
+            );
+            game.undo().unwrap();
+            assert!(parse_move(&game.position, uci).is_ok());
+        }
+    }
+    #[test]
+    fn known_or_lost_castling_rights_are_not_restored() {
+        let position = parse_fen("r3k2r/ppp2ppp/8/8/8/8/PPP2PPP/R3K2R b - - 0 1").unwrap();
+        let mut observed = Game::from_observed_position(position.clone());
+        let castle = parse_move(observed.tracking_position(), "e8g8").unwrap();
+        let mut known = Game::from_position(position);
+        assert!(known.play_captured(castle).is_err());
+        for played in ["h8g8", "b2b3", "g8h8", "b3b4"] {
+            observed.play_uci(played).unwrap();
+        }
+        assert!(observed.play_captured(castle).is_err());
+        assert!(parse_move(observed.tracking_position(), "e8c8").is_ok());
+        for _ in 0..4 {
+            observed.undo().unwrap();
+        }
+        assert!(parse_move(observed.tracking_position(), "e8g8").is_ok());
     }
     #[test]
     fn en_passant() {

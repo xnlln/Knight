@@ -1,6 +1,7 @@
 //! Legal, position-bound visual hints. A PV for another FEN is never painted.
 use analyzer_chess::{
-    Chess, Color, Move, Piece, Position, Role, Square, destination, fen, parse_move,
+    Chess, Color, Move, Piece, Position, Role, Square, castling_destinations, destination, fen,
+    parse_move,
 };
 use analyzer_engine::{Info, State};
 use egui::{Pos2, Rect, Vec2};
@@ -38,8 +39,7 @@ pub(crate) fn best_hint(pos: &Chess, state: &State, cached: Option<&Info>) -> Op
     let name = role_name(piece.role);
     let mut instruction = format!("{color} {name}: {from} to {to}");
     if let Move::Castle { king, rook } = m {
-        let file = if rook.file() > king.file() { 5 } else { 3 };
-        let rook_to = Square::new(king.rank().to_u32() * 8 + file);
+        let (_, rook_to) = castling_destinations(king, rook);
         instruction = format!("Castle: king {from} to {to}, rook {rook} to {rook_to}");
     } else if matches!(m, Move::EnPassant { .. }) {
         instruction.push_str(" · captures en passant");

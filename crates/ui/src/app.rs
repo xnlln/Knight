@@ -279,7 +279,7 @@ impl AnalyzerApp {
         }
         let mut game = self.game.clone();
         for m in moves {
-            if let Err(e) = game.play(*m) {
+            if let Err(e) = game.play_captured(*m) {
                 self.notice = e.to_string();
                 return;
             }
@@ -569,7 +569,7 @@ impl AnalyzerApp {
                 };
                 self.recognizer.submit_tracking(
                     image.clone(),
-                    self.game.position.clone(),
+                    self.game.tracking_position().clone(),
                     orientation,
                 );
                 self.track_sample = Some(Instant::now());
@@ -623,7 +623,8 @@ impl AnalyzerApp {
             self.stable_count = 1;
         }
         self.tracking_lost = false;
-        if track.moves.is_empty() || self.stable_count >= 3 {
+        let confirmations = if track.wait_for_castle { 4 } else { 3 };
+        if track.moves.is_empty() || self.stable_count >= confirmations {
             self.recognition_status = "Board linked. Following moves.".into();
             self.apply_captured_moves(&track.moves);
         } else {

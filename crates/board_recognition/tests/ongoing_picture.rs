@@ -113,3 +113,96 @@ fn follows_a_legal_move_after_importing_the_picture() {
     assert_eq!(tracked.moves[0].to(), analyzer_chess::Square::E2);
     assert!(tracked.confidence >= 0.75, "{}", tracked.confidence);
 }
+
+#[test]
+fn follows_black_castles_and_the_reply_from_an_ongoing_capture() {
+    use analyzer_chess::{Game, fen, parse_move, uci};
+    use image::imageops::{crop_imm, replace, rotate180};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let source = picture();
+    let square =
+        |file: u32, rank: u32| crop_imm(&source, 7 + file * 81, rank * 81, 81, 81).to_image();
+    let empty_light = square(0, 2);
+    let empty_dark = square(1, 0);
+    let king = square(4, 0);
+    // Use the same black rook artwork on a dark square for either side.
+    let rook = square(7, 0);
+    let mut before = source.clone();
+    for file in [3, 5] {
+        replace(&mut before, &empty_dark, 7 + file * 81, 0);
+    }
+    replace(&mut before, &empty_light, 7 + 6 * 81, 0);
+    let pos = parse_fen("r3k2r/pp1b1ppp/4p3/3pP3/P7/1P2P3/2P3PP/RN2KBNR b - - 0 1").unwrap();
+
+    for (white_bottom, rook_from, rook_to, king_to, rook_home, castle, san) in [
+        (true, 7, 5, 6, &empty_dark, "e8g8", "O-O"),
+        (false, 0, 3, 2, &empty_light, "e8c8", "O-O-O"),
+    ] {
+        let mut game = Game::from_observed_position(pos.clone());
+        assert!(parse_move(&game.position, castle).is_err());
+        let orient = |image: &image::RgbaImage| {
+            if white_bottom {
+                image.clone()
+            } else {
+                rotate180(image)
+            }
+        };
+        let mut bank = Recognizer::builtin_standard().unwrap();
+        bank.calibrate(&orient(&before), &pos, white_bottom)
+            .unwrap();
+        let worker = Worker::new(bank);
+        let track = |frame: &image::RgbaImage, game: &Game| {
+            worker.submit_tracking(
+                Arc::new(orient(frame)),
+                game.tracking_position().clone(),
+                Some(white_bottom),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(result) = worker.take_tracking() {
+                    break result.unwrap();
+                }
+                assert!(Instant::now() < deadline, "capture tracking timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut rook_only = before.clone();
+        replace(&mut rook_only, rook_home, 7 + rook_from * 81, 0);
+        replace(&mut rook_only, &rook, 7 + rook_to * 81, 0);
+        assert!(track(&rook_only, &game).wait_for_castle);
+
+        let mut after = rook_only;
+        replace(&mut after, &empty_light, 7 + 4 * 81, 0);
+        replace(&mut after, &king, 7 + king_to * 81, 0);
+        let mut reply = after.clone();
+        let bishop = square(5, 7);
+        replace(&mut reply, &empty_light, 7 + 5 * 81, 7 * 81);
+        replace(&mut reply, &bishop, 7 + 4 * 81, 6 * 81);
+
+        let fast = track(&reply, &game);
+        assert!(fast.confidence >= 0.92, "{castle}: {}", fast.confidence);
+        assert!(fast.moves.into_iter().map(uci).eq([castle, "f1e2"]));
+
+        for (frame, expected) in [(&after, castle), (&reply, "f1e2")] {
+            let tracked = track(frame, &game);
+            assert!(!tracked.wait_for_castle);
+            assert!(
+                tracked.confidence >= 0.92,
+                "{expected}: {}",
+                tracked.confidence
+            );
+            let [m] = tracked.moves.as_slice() else {
+                panic!("{expected}: got {:?}", tracked.moves);
+            };
+            assert_eq!(uci(*m), expected);
+            game.play_captured(*m).unwrap();
+        }
+        assert_eq!(game.moves[0].san, san);
+        assert_eq!(game.moves[1].san, "Be2");
+        assert_eq!(fen(&game.position).split_whitespace().nth(2), Some("-"));
+    }
+}

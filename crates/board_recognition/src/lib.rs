@@ -1,6 +1,6 @@
 //! Theme-calibrated recognition of tightly cropped, axis-aligned boards.
 //! Metadata is inherited only through an unambiguous legal move, never guessed.
-use analyzer_chess::{Chess, Move, Position, Square, placement};
+use analyzer_chess::{Chess, Move, Position, Role, Square, castling_destinations, placement};
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 mod grid;
@@ -74,6 +74,8 @@ const FULL_MARGIN: f32 = 0.5;
 /// explains a captured frame.
 pub struct Track {
     pub moves: Vec<Move>,
+    /// An apparent corner-rook move may be the first half of a castle animation.
+    pub wait_for_castle: bool,
     /// Piece placement of the chosen hypothesis (stable even when single
     /// squares flicker), for frame-stability checks.
     pub placement: String,
@@ -148,7 +150,8 @@ impl Prediction {
         let mut hypotheses = Vec::new();
         let current = position_labels(pos);
         hypotheses.push((score(&current), current, [None, None]));
-        for first in pos.legal_moves() {
+        let first_moves = pos.legal_moves();
+        for &first in &first_moves {
             let mut next = pos.clone();
             next.play_unchecked(first);
             let labels = position_labels(&next);
@@ -164,9 +167,19 @@ impl Prediction {
             .iter()
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap();
-        let outliers = (0..64)
-            .filter(|&sq| excess[sq][labels[sq] as usize] > OUTLIER)
-            .count();
+        let disagrees = |sq: usize| excess[sq][labels[sq] as usize] > OUTLIER;
+        if moves.iter().flatten().any(|m| {
+            let Move::Castle { king, rook } = *m else {
+                return false;
+            };
+            let (king_to, rook_to) = castling_destinations(king, rook);
+            [king, king_to, rook, rook_to]
+                .iter()
+                .any(|sq| disagrees(sq.to_usize()))
+        }) {
+            return Err(Error("Waiting for a clear castling frame".into()));
+        }
+        let outliers = (0..64).filter(|&sq| disagrees(sq)).count();
         if outliers > MAX_OUTLIERS {
             return Err(Error(format!(
                 "Board is not within two legal moves of the analyzer ({outliers} squares disagree). Match its position using FEN or the captured move list, then link again."
@@ -205,8 +218,17 @@ impl Prediction {
         for (sq, &l) in labels.iter().enumerate() {
             squares[sq] = "KQRBNPkqrbnp".chars().nth(l as usize);
         }
+        let wait_for_castle = match *moves {
+            [Some(Move::Normal { role: Role::Rook, from, to, capture: None, .. }), None] => {
+                first_moves.iter().any(|m| {
+                    matches!(*m, Move::Castle { king, rook } if rook == from && castling_destinations(king, rook).1 == to)
+                })
+            }
+            _ => false,
+        };
         Ok(Track {
             moves: moves.iter().copied().flatten().collect(),
+            wait_for_castle,
             placement: encode_placement(&squares),
             confidence,
             outliers,

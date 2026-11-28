@@ -14,6 +14,7 @@ pub(crate) struct PositionReader {
     image: Option<Arc<RgbaImage>>,
     squares: [Option<char>; 64],
     confidence: [f32; 64],
+    castling_known: bool,
     rights: [bool; 4],
     ep: String,
     editing: bool,
@@ -33,6 +34,7 @@ impl Default for PositionReader {
             image: None,
             squares: [None; 64],
             confidence: [0.0; 64],
+            castling_known: false,
             rights: [false; 4],
             ep: String::new(),
             editing: false,
@@ -49,7 +51,7 @@ impl PositionReader {
         let mut rights: String = "KQkq"
             .chars()
             .zip(self.rights)
-            .filter_map(|(label, enabled)| enabled.then_some(label))
+            .filter_map(|(label, enabled)| (self.castling_known && enabled).then_some(label))
             .collect();
         if rights.is_empty() {
             rights.push('-');
@@ -66,6 +68,7 @@ impl PositionReader {
         self.squares.reverse();
         self.confidence.reverse();
         self.white_bottom = !self.white_bottom;
+        self.castling_known = false;
         self.rights = [false; 4];
         self.ep.clear();
     }
@@ -132,6 +135,7 @@ impl AnalyzerApp {
         };
         self.recognition_enabled = false;
         r.image = Some(image.clone());
+        r.castling_known = false;
         r.rights = [false; 4];
         r.ep.clear();
         r.editing = false;
@@ -219,7 +223,11 @@ impl AnalyzerApp {
             }
             self.use_recognizer(bank);
         }
-        self.game = Game::from_position(position);
+        self.game = if live && !self.reader.castling_known {
+            Game::from_observed_position(position)
+        } else {
+            Game::from_position(position)
+        };
         self.orientation = if self.reader.white_bottom { 1 } else { 2 };
         self.flipped = !self.reader.white_bottom;
         self.recognition_enabled = live;
@@ -327,11 +335,15 @@ impl AnalyzerApp {
                         cancel = ui.button("Cancel").clicked();
                     });
                     egui::CollapsingHeader::new("Castling and en passant").show(ui, |ui| {
-                        ui.label("Enable castling only for kings and rooks that have never moved.");
-                        ui.horizontal_wrapped(|ui| {
-                            for (right, label) in self.reader.rights.iter_mut().zip(["White kingside", "White queenside", "Black kingside", "Black queenside"]) {
-                                ui.checkbox(right, label);
-                            }
+                        ui.checkbox(&mut self.reader.castling_known, "I know the castling rights")
+                            .on_hover_text("Leave this off to recognize a castle when it happens on the captured board.");
+                        ui.add_enabled_ui(self.reader.castling_known, |ui| {
+                            ui.label("Select the rights still available in this game.");
+                            ui.horizontal_wrapped(|ui| {
+                                for (right, label) in self.reader.rights.iter_mut().zip(["White kingside", "White queenside", "Black kingside", "Black queenside"]) {
+                                    ui.checkbox(right, label);
+                                }
+                            });
                         });
                         ui.horizontal(|ui| {
                             ui.label("En passant target");

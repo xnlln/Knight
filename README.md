@@ -86,8 +86,10 @@ The reader fits a square grid within small margins and supports the standard
 piece style in the supplied screenshot and previously learned themes. Keep all
 64 squares visible and the board level. A new crop or a different theme can need
 a rescan or calibration. For an ongoing image, the selected turn initializes the
-position without previous moves. Castling and en passant can be entered in the
-review when known. Move counters begin at 0 / 1.
+position without previous moves. When following a live capture, Knight can
+confirm kingside or queenside castling from the visible move. Enter known
+castling rights and the en passant square in the review if available.
+Move counters begin at 0 / 1.
 
 WGC captures the selected monitor because Windows exposes window/monitor capture
 items, not arbitrary rectangle items. D3D11 crops the ROI on the GPU before CPU
